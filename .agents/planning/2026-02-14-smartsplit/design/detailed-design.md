@@ -15,7 +15,8 @@
 5. [Data Models](#5-data-models)
 6. [Error Handling](#6-error-handling)
 7. [Testing Strategy](#7-testing-strategy)
-8. [Appendices](#8-appendices)
+8. [Environment Configuration & Deployment](#8-environment-configuration--deployment)
+9. [Appendices](#9-appendices)
 
 ---
 
@@ -597,6 +598,13 @@ erDiagram
 
 **settlements (P1):** Records of manual "mark as paid" actions. A settlement reduces or zeroes out a debt.
 
+> **Design note on denormalization:** The settlements table includes both `debt_id` and redundant `from_user_id` / `to_user_id` fields. This is intentional:
+> 1. **Audit trail**: If the debt record is later deleted or recalculated, the settlement history remains intact with the original participants.
+> 2. **Query performance**: Listing "all settlements involving user X" doesn't require joining through the debts table.
+> 3. **Historical accuracy**: Debts are live, mutable records that get recalculated when expenses change. Settlements are immutable snapshots of payment events.
+>
+> The tradeoff: slight data redundancy vs. preserving complete settlement history even if underlying debts are modified or removed.
+
 **ocr_results:** Stores the raw and normalized OCR response for every scanned receipt. Useful for debugging, re-processing, and auditing.
 
 **invitations (P1):** Tracks email and link-based invitations to join an expense.
@@ -791,7 +799,163 @@ Offline support introduces the possibility of conflicts when receipts queued in 
 
 ---
 
-## 8. Appendices
+## 8. Environment Configuration & Deployment
+
+### 8.1 Secrets Management
+
+**Sensitive credentials that must be kept secure:**
+
+| Secret | Purpose | Storage Location |
+|---|---|---|
+| `GOOGLE_CLIENT_ID` | OAuth 2.0 client ID | Environment variable |
+| `GOOGLE_CLIENT_SECRET` | OAuth 2.0 client secret | Environment variable (never committed) |
+| `JWT_SECRET_KEY` | Sign and verify auth tokens | Environment variable (generated per environment) |
+| `DATABASE_URL` | PostgreSQL connection string | Environment variable |
+| `REDIS_URL` | Redis connection string | Environment variable |
+| `AZURE_DI_ENDPOINT` | Azure Document Intelligence endpoint | Environment variable |
+| `AZURE_DI_KEY` | Azure Document Intelligence API key | Environment variable |
+| `AWS_ACCESS_KEY_ID` | S3 image storage (if using AWS) | Environment variable |
+| `AWS_SECRET_ACCESS_KEY` | S3 image storage (if using AWS) | Environment variable |
+
+**Storage strategy:**
+- **Local development**: `.env.local` file (gitignored, template provided as `.env.example`)
+- **Production**: Cloud provider secrets manager (e.g., Vercel Environment Variables, Railway Secrets, AWS Secrets Manager)
+- **Never commit secrets to git** - use `.env.example` with placeholder values
+
+### 8.2 Environment-Specific Configuration
+
+**Three environments:**
+
+| Config | Development | Staging | Production |
+|---|---|---|---|
+| **Backend URL** | `http://localhost:8000` | `https://api-staging.smartsplit.app` | `https://api.smartsplit.app` |
+| **Frontend URL** | `http://localhost:3000` | `https://staging.smartsplit.app` | `https://smartsplit.app` |
+| **Database** | Local PostgreSQL or Docker | Managed PostgreSQL (Railway/Supabase) | Managed PostgreSQL (production tier) |
+| **Redis** | Local or Docker | Managed Redis | Managed Redis (production tier) |
+| **CORS Origins** | `http://localhost:3000` | `https://staging.smartsplit.app` | `https://smartsplit.app` |
+| **Azure DI Tier** | F0 (free) | F0 or S0 (paid) | S0 (paid, higher rate limits) |
+| **OAuth Redirect URI** | `http://localhost:3000/auth/callback` | `https://staging.smartsplit.app/auth/callback` | `https://smartsplit.app/auth/callback` |
+| **Debug Mode** | `True` | `False` | `False` |
+| **Log Level** | `DEBUG` | `INFO` | `WARNING` |
+
+### 8.3 Required Environment Variables
+
+**Backend (FastAPI) - `.env` template:**
+
+```bash
+# Database
+DATABASE_URL=postgresql://user:password@localhost:5432/smartsplit
+
+# Redis
+REDIS_URL=redis://localhost:6379/0
+
+# Auth
+JWT_SECRET_KEY=your-secret-key-here  # Generate with: openssl rand -hex 32
+JWT_ALGORITHM=HS256
+ACCESS_TOKEN_EXPIRE_MINUTES=30
+
+# Google OAuth
+GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+GOOGLE_CLIENT_SECRET=your-client-secret
+
+# Azure Document Intelligence
+AZURE_DI_ENDPOINT=https://your-region.api.cognitive.microsoft.com/
+AZURE_DI_KEY=your-azure-key
+
+# AWS S3 (optional, if using S3 for images)
+AWS_ACCESS_KEY_ID=your-access-key
+AWS_SECRET_ACCESS_KEY=your-secret-key
+S3_BUCKET_NAME=smartsplit-receipts
+
+# CORS
+CORS_ORIGINS=http://localhost:3000,https://smartsplit.app
+
+# App Config
+ENVIRONMENT=development  # development | staging | production
+DEBUG=True
+```
+
+**Frontend (Next.js) - `.env.local` template:**
+
+```bash
+# API
+NEXT_PUBLIC_API_URL=http://localhost:8000
+
+# Google OAuth (public client ID)
+NEXT_PUBLIC_GOOGLE_CLIENT_ID=your-client-id.apps.googleusercontent.com
+
+# App Config
+NEXT_PUBLIC_ENVIRONMENT=development
+```
+
+### 8.4 Local Development Setup
+
+**Prerequisites:**
+- Node.js 20+
+- Python 3.11+
+- PostgreSQL 15+
+- Redis 7+
+
+**Option A: Docker Compose (Recommended)**
+
+```bash
+# Start all services (PostgreSQL, Redis, backend, frontend)
+docker-compose up -d
+
+# Backend runs on http://localhost:8000
+# Frontend runs on http://localhost:3000
+```
+
+**Option B: Manual Setup**
+
+```bash
+# 1. Start PostgreSQL and Redis
+brew services start postgresql@15
+brew services start redis
+
+# 2. Backend setup
+cd backend
+python -m venv venv
+source venv/bin/activate
+pip install -r requirements.txt
+alembic upgrade head  # Run migrations
+uvicorn app.main:app --reload
+
+# 3. Frontend setup (separate terminal)
+cd frontend
+npm install
+npm run dev
+```
+
+**Initial data setup:**
+```bash
+# Create test user (optional)
+python scripts/seed_data.py
+```
+
+### 8.5 Deployment
+
+**Backend deployment:**
+- **Platform**: Railway, Render, or AWS ECS
+- **Build command**: `pip install -r requirements.txt`
+- **Start command**: `uvicorn app.main:app --host 0.0.0.0 --port $PORT`
+- **Health check**: `GET /health`
+
+**Frontend deployment:**
+- **Platform**: Vercel (recommended for Next.js)
+- **Build command**: `npm run build`
+- **Start command**: `npm start`
+- **Environment variables**: Set in Vercel dashboard
+
+**Database migrations:**
+```bash
+# Run before deploying new backend version
+alembic upgrade head
+```
+
+---
+
+## 9. Appendices
 
 ### Appendix A: Technology Choices
 
